@@ -1,117 +1,93 @@
-const crypto = require('crypto');
 const axios = require('axios');
+const qs = require('querystring');
 
-// ================================================================
-// 🛠️  EXTRACT THESE TWO CONSTANTS FROM ytmp3.gl/ytmp3.js
-// ================================================================
-
-// 1. CUSTOM ALPHABET – a shuffled version of Base64 URL-safe chars
-//    Search in ytmp3.js for a string like:
-//    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-//    but it may be reordered. Copy the exact string.
-const CUSTOM_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'; // <-- REPLACE ME
-
-// 2. SECRET KEY – used in HMAC‑SHA256
-//    Search for "createHmac" or "sha256" and find the key string literal.
-const SECRET_KEY = 'your_secret_key_here'; // <-- REPLACE ME
-
-// ================================================================
-// END OF USER‑CONFIGURABLE SECTION
-// ================================================================
-
-// Subdomains that ytmp3.gl uses (they rotate; pick any)
-const SUBDOMAINS = ['occcoc', 'cocooc'];
-
-// Helper: extract YouTube video ID from any YouTube URL
-function getVideoId(url) {
-  const regex = /(?:youtube\.com\/(?:[^\/]+\/.+\/|(?:v|e(?:mbed)?)\/|.*[?&]v=)|youtu\.be\/)([^"&?\/\s]{11})/;
-  const match = url.match(regex);
-  return match ? match[1] : null;
-}
-
-// Encode video ID using the custom alphabet (must match frontend)
-function encodeVideoId(videoId) {
-  // The frontend takes the 11‑char ID and converts it using a custom base64‑like encoding.
-  // For simplicity, we assume the standard Base64 URL‑safe encoding is used.
-  // If the actual alphabet is different, you must implement the mapping here.
-  // Most often it's just standard Base64 with URL‑safe chars.
-  return Buffer.from(videoId).toString('base64')
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
-    .replace(/=+$/, '');
-}
-
-// Generate HMAC‑SHA256 signature (URL‑safe base64)
-function generateSignature(encodedVideo, format, timestamp) {
-  const message = `${encodedVideo}:${format}:${timestamp}`;
-  const hmac = crypto.createHmac('sha256', SECRET_KEY);
-  hmac.update(message);
-  return hmac.digest('base64url');
-}
-
-// Main Netlify function handler
 exports.handler = async (event) => {
-  // 1. Parse query parameter
+  // 1. Get YouTube URL from query string
   const url = event.queryStringParameters?.url;
   if (!url) {
     return {
       statusCode: 400,
-      body: JSON.stringify({ error: 'Missing ?url=... (YouTube URL)' })
+      body: JSON.stringify({ error: 'Missing ?url=... (e.g. ?url=https://youtu.be/xxx)' })
     };
   }
-
-  // 2. Extract video ID
-  const videoId = getVideoId(url);
-  if (!videoId) {
-    return {
-      statusCode: 400,
-      body: JSON.stringify({ error: 'Invalid YouTube URL' })
-    };
-  }
-
-  const format = 'mp3';
-  const timestamp = Date.now();
-
-  // 3. Encode video ID (using the same method as frontend)
-  const encoded = encodeVideoId(videoId);
-
-  // 4. Generate signature
-  const sig = generateSignature(encoded, format, timestamp);
-
-  // 5. Pick a subdomain (rotate if you like)
-  const subdomain = SUBDOMAINS[0];
-
-  // 6. Build the conversion URL
-  const convertUrl = `https://${subdomain}.gammacloud.net/api/v1/convert?sig=${sig}&v=${encoded}&f=${format}&_=${timestamp}`;
 
   try {
-    // 7. Make the GET request, but do NOT follow redirects – we need the Location header
-    const response = await axios.get(convertUrl, {
+    // 2. Send the URL to ytmp3.gl via POST (just like the web form does)
+    const response = await axios({
+      method: 'post',
+      url: 'https://ytmp3.gl/',
+      data: qs.stringify({ video: url }),
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36',
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8'
+      },
+      // Don't follow redirects automatically – we need to catch them
       maxRedirects: 0,
-      validateStatus: status => status === 302 || status === 301
+      validateStatus: status => status >= 200 && status < 400
     });
 
-    const downloadUrl = response.headers.location;
-    if (!downloadUrl) {
-      throw new Error('No redirect location (download URL) found');
+    // 3. Check if the server redirected us directly to the MP3 file
+    if (response.status === 301 || response.status === 302) {
+      const downloadUrl = response.headers.location;
+      if (downloadUrl) {
+        return {
+          statusCode: 200,
+          body: JSON.stringify({ success: true, downloadUrl })
+        };
+      }
     }
 
-    // 8. Return the direct link as JSON
-    return {
-      statusCode: 200,
-      body: JSON.stringify({
-        success: true,
-        downloadUrl: downloadUrl
-      })
-    };
+    // 4. If no redirect, parse the HTML response for a download link
+    const html = response.data;
+    let downloadUrl = null;
+
+    // Look for JavaScript redirect (e.g. window.location.href = "...")
+    const jsRedirect = html.match(/window\.location\.href\s*=\s*["']([^"']*)["']/i);
+    if (jsRedirect) downloadUrl = jsRedirect[1];
+
+    // Look for <a> tag linking to gammacloud.net (MP3)
+    if (!downloadUrl) {
+      const anchorMatch = html.match(/<a[^>]+href="([^"]*gammacloud[^"]*\.mp3[^"]*)"[^>]*>/i);
+      if (anchorMatch) downloadUrl = anchorMatch[1];
+    }
+
+    // Look for any CDN link ending in .mp3
+    if (!downloadUrl) {
+      const cdnMatch = html.match(/<a[^>]+href="([^"]*cdn[^"]*\.mp3[^"]*)"[^>]*>/i);
+      if (cdnMatch) downloadUrl = cdnMatch[1];
+    }
+
+    // 5. Return the result
+    if (downloadUrl) {
+      return {
+        statusCode: 200,
+        body: JSON.stringify({ success: true, downloadUrl })
+      };
+    } else {
+      return {
+        statusCode: 500,
+        body: JSON.stringify({ error: 'Could not find download link in response' })
+      };
+    }
+
   } catch (error) {
-    console.error('Conversion error:', error.message);
+    // Axios throws an error when it encounters a redirect (we actually want that)
+    if (error.response && (error.response.status === 301 || error.response.status === 302)) {
+      const downloadUrl = error.response.headers.location;
+      if (downloadUrl) {
+        return {
+          statusCode: 200,
+          body: JSON.stringify({ success: true, downloadUrl })
+        };
+      }
+    }
+
+    // Real error – log it and return a 500
+    console.error('Conversion failed:', error.message);
     return {
       statusCode: 500,
-      body: JSON.stringify({
-        error: 'Failed to get download link',
-        details: error.message
-      })
+      body: JSON.stringify({ error: 'Conversion failed', details: error.message })
     };
   }
 };
